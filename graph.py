@@ -3,7 +3,7 @@ import numpy as np
 import plotly.graph_objects as go
 
 
-# Check whether a point satisfies a constraint
+# 1. Check if a point satisfies a constraint
 def is_inside(point, a, b, operator, c):
     x, y = point
     value = a*x + b*y
@@ -19,7 +19,7 @@ def is_inside(point, a, b, operator, c):
     raise ValueError("Invalid operator")
 
 
-# Find the intersection of a segment and a line
+# 2. Intersection between a segment and a line
 def segment_intersection(p1, p2, a, b, c):
     f1 = a*p1[0] + b*p1[1] - c
     f2 = a*p2[0] + b*p2[1] - c
@@ -37,42 +37,54 @@ def segment_intersection(p1, p2, a, b, c):
     )
 
 
-# Clip a polygon with one inequality
+# 3. Clip a polygon with one inequality
 def clip_polygon(polygon, a, b, operator, c):
     if not polygon:
         return []
 
     result = []
-
     previous = polygon[-1]
-    previous_inside = is_inside(
-        previous, a, b, operator, c
-    )
 
     for current in polygon:
-        current_inside = is_inside(
+        prev_inside = is_inside(
+            previous, a, b, operator, c
+        )
+        curr_inside = is_inside(
             current, a, b, operator, c
         )
 
-        if current_inside != previous_inside:
-            point = segment_intersection(
-                previous, current, a, b, c
+        if prev_inside != curr_inside:
+            result.append(
+                segment_intersection(
+                    previous, current, a, b, c
+                )
             )
-            result.append(point)
 
-        if current_inside:
+        if curr_inside:
             result.append(current)
 
         previous = current
-        previous_inside = current_inside
 
-    return result
+    # Remove consecutive duplicate points
+    unique = []
+
+    for p in result:
+        if not unique or np.linalg.norm(
+            np.array(p) - np.array(unique[-1])
+        ) > 1e-8:
+            unique.append(p)
+
+    if len(unique) > 1 and np.linalg.norm(
+        np.array(unique[0]) - np.array(unique[-1])
+    ) < 1e-8:
+        unique.pop()
+
+    return unique
 
 
-# Calculate the feasible region inside the plot
-def feasible_polygon(constraints, limit=6):
+# 4. Calculate the visible feasible region
+def feasible_polygon(constraints, limit):
 
-    # Start with the positive quadrant view
     polygon = [
         (0, 0),
         (limit, 0),
@@ -83,7 +95,6 @@ def feasible_polygon(constraints, limit=6):
     for a, b, operator, c in constraints:
 
         if operator == "=":
-            # An equality represents two inequalities
             polygon = clip_polygon(
                 polygon, a, b, "<=", c
             )
@@ -101,29 +112,51 @@ def feasible_polygon(constraints, limit=6):
     return polygon
 
 
-# Get the visible part of a constraint line
-def line_points(a, b, c, limit=6):
+# 5. Calculate a useful display limit
+def get_plot_limit(constraints, result=None):
+    values = [6.0]
+
+    for a, b, operator, c in constraints:
+        if abs(a) > 1e-12:
+            intercept = c/a
+            if intercept > 0:
+                values.append(intercept)
+
+        if abs(b) > 1e-12:
+            intercept = c/b
+            if intercept > 0:
+                values.append(intercept)
+
+    if result and result.get("status") == "Optimal":
+        for key in ("x", "y"):
+            value = result.get(key)
+            if value is not None:
+                values.append(abs(value))
+
+    return 1.25 * max(values)
+
+
+# 6. Find where a line crosses the plot boundaries
+def line_points(a, b, c, limit):
     points = []
 
     if abs(b) > 1e-12:
         for x in (0, limit):
-            y = (c - a*x) / b
+            y = (c - a*x)/b
             if -1e-9 <= y <= limit + 1e-9:
-                points.append((x, max(0, min(limit, y))))
+                points.append((x, np.clip(y, 0, limit)))
 
     if abs(a) > 1e-12:
         for y in (0, limit):
-            x = (c - b*y) / a
+            x = (c - b*y)/a
             if -1e-9 <= x <= limit + 1e-9:
-                points.append((max(0, min(limit, x)), y))
+                points.append((np.clip(x, 0, limit), y))
 
-    # Remove duplicate points
     unique = []
 
     for p in points:
         if not any(
-            abs(p[0]-q[0]) < 1e-9
-            and abs(p[1]-q[1]) < 1e-9
+            np.linalg.norm(np.array(p)-np.array(q)) < 1e-8
             for q in unique
         ):
             unique.append(p)
@@ -131,15 +164,17 @@ def line_points(a, b, c, limit=6):
     return unique[:2]
 
 
-# Main plotting function
-def plot_lp(constraints, result=None, limit=6):
+# 7. Create the main interactive graph
+def plot_lp(constraints, result=None, limit=None):
+
+    if limit is None:
+        limit = get_plot_limit(constraints, result)
 
     fig = go.Figure()
-
-    # 1. Feasible region
     polygon = feasible_polygon(constraints, limit)
 
-    if polygon:
+    # Feasible region
+    if len(polygon) >= 3:
         px = [p[0] for p in polygon]
         py = [p[1] for p in polygon]
 
@@ -148,13 +183,13 @@ def plot_lp(constraints, result=None, limit=6):
             y=py,
             fill="toself",
             fillcolor="rgba(0,180,100,0.25)",
-            line=dict(color="green"),
+            line=dict(color="green", width=2),
             name="Feasible Region",
             mode="lines"
         ))
 
-    # 2. Constraint lines
-    for i, (a, b, operator, c) in enumerate(constraints):
+    # Constraint boundaries
+    for a, b, operator, c in constraints:
         points = line_points(a, b, c, limit)
 
         if len(points) == 2:
@@ -165,27 +200,36 @@ def plot_lp(constraints, result=None, limit=6):
                 name=f"{a}x + {b}y {operator} {c}"
             ))
 
-    # 3. Optimal solution
+    # Feasible polygon vertices within the view
+    # These may include artificial plot-boundary corners.
+    if len(polygon) >= 3:
+        fig.add_trace(go.Scatter(
+            x=[p[0] for p in polygon],
+            y=[p[1] for p in polygon],
+            mode="markers",
+            marker=dict(size=7, color="green"),
+            name="Visible Region Vertices"
+        ))
+
+    # Optimal point from PuLP
     if result and result.get("status") == "Optimal":
-        x_opt = result["x"]
-        y_opt = result["y"]
-        z_opt = result["z"]
+        x_opt = result.get("x")
+        y_opt = result.get("y")
+        z_opt = result.get("z")
 
         if x_opt is not None and y_opt is not None:
+            label = f"Optimal ({x_opt:.2f}, {y_opt:.2f})"
+
             fig.add_trace(go.Scatter(
                 x=[x_opt],
                 y=[y_opt],
                 mode="markers+text",
-                marker=dict(
-                    color="red",
-                    size=12
-                ),
-                text=[f"Optimal ({x_opt:.2f}, {y_opt:.2f})"],
+                marker=dict(color="red", size=13),
+                text=[label],
                 textposition="top right",
                 name=f"Optimal Z = {z_opt:.2f}"
             ))
 
-    # 4. Layout
     fig.update_layout(
         title="Linear Programming Graphical Solution",
         xaxis_title="x",
@@ -204,7 +248,7 @@ def plot_lp(constraints, result=None, limit=6):
     return fig
 
 
-# Test the graph
+# 8. Test the graph
 if __name__ == "__main__":
 
     constraints = [
